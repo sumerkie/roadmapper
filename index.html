@@ -38,7 +38,7 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 </style>
 </head>
 <body>
-<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 40</p>
+<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 42</p>
 <button id="theme" style="margin-top:10px;background:#ffffff26">Dark mode</button></header>
 <main>
 <section class="panel">
@@ -63,6 +63,19 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 <ul id="roads"></ul>
 </details>
 <div id="miles" style="font-weight:700;font-size:14px;margin:6px 0"></div>
+<div id="areas" style="font-size:14px;margin:0 0 6px"></div>
+<details style="margin:6px 0">
+<summary style="font-size:14px;padding:6px 0;cursor:pointer">Account (optional)</summary>
+<div class="small">Back up your roads and open them on any device. Your email and roads are stored by this site. No emails are sent, so there is no password reset.</div>
+<div id="signedout">
+<input id="email" type="text" inputmode="email" autocapitalize="off" autocomplete="username" placeholder="Email">
+<input id="password" type="password" autocomplete="current-password" placeholder="Password (6+ characters)" style="width:100%;font-size:16px;padding:10px;margin-top:6px">
+<button id="signin" style="width:100%;margin-top:6px">Sign in</button>
+<button class="secondary" id="signup" style="width:100%;margin-top:6px">Create account</button>
+</div>
+<button class="secondary" id="signout" style="width:100%;margin-top:6px" hidden>Sign out</button>
+<div id="account" class="small"></div>
+</details>
 <details style="margin:6px 0">
 <summary style="font-size:14px;padding:6px 0;cursor:pointer">Add roads from a map link</summary>
 <input id="paste" type="text" placeholder="Paste your map link">
@@ -100,13 +113,15 @@ function say(s){statusEl.textContent=s}
 let undoStack=[],current='[]';
 const linked=/^#(map|file|m)=/.test(location.hash);
 const snapshot=()=>JSON.stringify(items.map(({name,place,color,lines,route,batch,section})=>({name,place,color,lines,route,batch,section})));
-function store(){if(linked)return true;try{localStorage.setItem('roadmapper-items',current);return true}catch(e){return false}}
+function store(){if(linked)return true;cloudSoon();try{localStorage.setItem('roadmapper-items',current);return true}catch(e){return false}}
 function save(){updateMiles();const next=snapshot();if(next!==current){undoStack.push(current);if(undoStack.length>15)undoStack.shift();current=next}return store()}
 // The invisible wide line makes the thin one easy to tap.
 function drawRoad(lines,color){return L.featureGroup([L.polyline(lines,{color,weight:2.5,opacity:1,bubblingMouseEvents:false}),L.polyline(lines,{color,weight:18,opacity:0,bubblingMouseEvents:false})]).addTo(map)}
 const label=it=>[it.name+(it.route?` (${it.route})`:''),it.place].filter(Boolean).join(' — ');
 function removeItems(list){endTrim();list.forEach(x=>map.removeLayer(x.layer));items=items.filter(x=>!list.includes(x));map.closePopup();save();drawList()}
 function addPopup(it){
+ it.layer.getLayers?.()[0]?.setStyle({weight:weightOf(it)});
+ if(linked)return;
  it.layer.on('click',e=>{
   it.tapped=e.latlng;
   if(connecting){setTimeout(()=>map.closePopup());pickSpot(e.latlng)}
@@ -119,6 +134,7 @@ function addPopup(it){
   sideChoices(it,it.tapped).forEach(s=>button(`Remove ${compass(s.h)}bound side`,()=>{setLines(it,removeSide(it.lines,s));drawList();say('Removed that side. Tap Undo if that was a mistake.')}));
   button('Add road or exit here',()=>{map.closePopup();addAt(it.tapped)});
   button('Merge with another road',()=>{map.closePopup();connecting=null;merging=it;say('Now tap the highlighted road to merge with this one.')});
+  button('Remove this stretch',()=>{setLines(it,dropStretch(it.lines,it.tapped));if(!it.lines.length)removeItems([it]);else drawList()});
   button('Remove',()=>removeItems([it]));
   return box;
  });
@@ -236,7 +252,7 @@ document.getElementById('add').onclick=async()=>{
  }
 
  try{
-  const trip=splitRoads2(name),counties=name&&parseCounties(place);
+  const trip=splitRoads2(name),counties=name&&(parseCounties(place)||parseCities(place));
   if(counties){
    const button=document.getElementById('add');button.disabled=true;say('Searching those counties…');
    try{await addInCounties(trip?trip.roads:[name],counties,color)}finally{button.disabled=false}
@@ -638,13 +654,23 @@ async function addJoined(roads,states,color){
 // "Rutherford & Williamson Co TN" means those counties in that state.
 function parseCounties(text){
  if(/\s+to\s+|[–—]|\s-\s|(county|co\.?|parish)\s*-/i.test(text))return null;
- const [base,state]=splitState(text),word=/\b(counties|county|co\.?|parishes|parish)(?![a-z])/gi;
+ const state=splitState(text)[1],base=dropState(text,state),word=/\b(counties|county|co\.?|parishes|parish)(?![a-z])/gi;
  if(!state||!base.match(word))return null;
  const names=base.replace(word,'').split(/\s*(?:&|,|\+|\/|\band\b)\s*/i).map(t=>t.trim()).filter(Boolean);
  return names.length?{names,state}:null;
 }
-async function addInCounties(roads,{names,state},color){
- const kind=state==='Louisiana'?'Parish':'County',code=Object.keys(STATES).find(k=>STATES[k]===state),areas=[];
+function dropState(text,state){
+ if(!state)return text;
+ const code=Object.keys(STATES).find(k=>STATES[k]===state);
+ return text.replace(new RegExp(`[\\s,]+(${state}|${code})\\.?$`,'i'),'');
+}
+function parseCities(text){
+ if(/[-–—]|\s+to\s+/i.test(text))return null;
+ const state=splitState(text)[1],base=dropState(text,state),names=base.split(/\s*(?:&|,|;|\band\b)\s*/i).map(n=>splitState(n)[0].trim()).filter(Boolean);
+ return state&&names.length>1&&!names.every(stateName)?{names,state,cities:true}:null;
+}
+async function addInCounties(roads,{names,state,cities},color){
+ const kind=cities?'':state==='Louisiana'?'Parish':'County',code=Object.keys(STATES).find(k=>STATES[k]===state),areas=[];
  for(const name of names){
   const r=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=us&limit=1&polygon_geojson=1&polygon_threshold=0.001&q='+encodeURIComponent(`${name} ${kind}, ${state}`),{headers:{'Accept-Language':'en'}});
   const hit=r.ok&&(await r.json())[0],g=hit&&hit.geojson;
@@ -685,8 +711,53 @@ function besideParts(parts,at){
  const out={};parts.forEach((part,i)=>(out[find(i)]=out[find(i)]||[]).push(...part));
  return Object.values(out);
 }
+// Interstates are thickest, then highways, then everything else.
+function weightOf(it){
+ const t=`${it.name} ${it.route||''}`;
+ if(it.name.startsWith('Trip'))return 2.2;
+ if(/interstate|\bI[- ]?\d/i.test(t))return 4;
+ return /highway|hwy|state route|\b(US|SR|[A-Z]{2})[- ]?\d/.test(t)?2.8:1.8;
+}
+// Removes the tapped stretch, out to the nearest fork or end (both sides of a divided road).
+function dropStretch(lines,at){
+ const {all,twin}=segmentsOf(lines),key=p=>p.join(),node=new Map();
+ all.forEach(x=>[x.a,x.b].forEach(p=>{if(!node.has(key(p)))node.set(key(p),[]);node.get(key(p)).push(x)}));
+ const near=all.reduce((x,y)=>distanceTo([y.a,y.b],at)<distanceTo([x.a,x.b],at)?y:x),gone=new Set();
+ const spread=first=>{const queue=[first];while(queue.length){const x=queue.pop();if(gone.has(x))continue;gone.add(x);for(const p of [x.a,x.b]){const here=node.get(key(p));if(here.length===2)queue.push(...here)}}};
+ spread(near);const other=twin(near);
+ if(other&&distanceTo([other.a,other.b],at)<80)spread(other);
+ return joinLines(all.filter(x=>!gone.has(x)).map(x=>[x.a,x.b]));
+}
+// County and state outlines, loaded once, from US Census based map data.
+let atlasPromise=null;
+const polygons=f=>f.geometry.type==='Polygon'?[f.geometry.coordinates]:f.geometry.coordinates;
+function atlas(){
+ return atlasPromise||(atlasPromise=(async()=>{
+  await new Promise((done,fail)=>{const tag=document.createElement('script');tag.src='https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js';tag.onload=done;tag.onerror=fail;document.body.append(tag)});
+  const data=await (await fetch('https://cdn.jsdelivr.net/npm/us-atlas@3.0.1/counties-10m.json')).json();
+  const features=name=>topojson.feature(data,data.objects[name]).features;
+  const counties=features('counties').map(f=>{const all=polygons(f).flat(2),x=all.map(p=>p[0]),y=all.map(p=>p[1]);return {id:f.id,rings:polygons(f).flat().map(r=>r.map(([lon,lat])=>[lat,lon])),box:[Math.min(...y),Math.max(...y),Math.min(...x),Math.max(...x)]}});
+  return {features,counties};
+ })().catch(e=>{atlasPromise=null;throw e}));
+}
+const countyAt=new Map();let areaRun=0;
+async function updateAreas(){
+ const run=++areaRun,label=document.getElementById('areas');
+ if(!items.length){label.textContent='';return}
+ try{
+  const {counties}=await atlas(),found=new Set();let last=null;
+  const has=(c,p)=>p[0]>=c.box[0]&&p[0]<=c.box[1]&&p[1]>=c.box[2]&&p[1]<=c.box[3]&&inside(p,c.rings);
+  for(const it of items)for(const line of it.lines)for(const p of fill(line)){
+   const cell=Math.round(p[0]*200)+','+Math.round(p[1]*200);
+   if(!countyAt.has(cell)){if(!last||!has(last,p))last=counties.find(c=>has(c,p))||null;countyAt.set(cell,last&&last.id)}
+   if(countyAt.get(cell))found.add(countyAt.get(cell));
+  }
+  if(run===areaRun)label.textContent=`Counties: ${found.size} · States: ${new Set([...found].map(id=>id.slice(0,2))).size}`;
+ }catch(e){label.textContent='County count is unavailable right now.'}
+}
 // Miles of highlighted road. Both sides of a highway, and roads added twice, count once.
 function updateMiles(){
+ updateAreas();
  const grid=new Map();let metres=0,chain=0;
  for(const line of joinLines(items.flatMap(it=>it.lines))){
   chain++;let run=0;
@@ -779,7 +850,7 @@ async function addAt(at){
 let popupClosed=0,looking=false;
 map.on('popupclose',()=>popupClosed=Date.now());
 map.on('click',e=>{
- if(previews.length)return;
+ if(previews.length||linked)return;
  if(connecting)return pickSpot(e.latlng);
  if(merging){merging=null;say('Merge cancelled.');return}
  if(!trim&&Date.now()-popupClosed>=300)addAt(e.latlng);
@@ -1124,7 +1195,14 @@ async function picture(card,states){
    jobs.push(tile(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`).then(img=>g.drawImage(img,x*256-left,y*256-top)));
   await Promise.all(jobs);
   g.lineWidth=3;g.lineCap=g.lineJoin='round';
-  items.forEach(it=>{g.lineWidth=!it.name.startsWith('Trip')&&/(^|\s)(I[- ]?\d|interstate)/i.test(`${it.name} ${it.route||''}`)?6:3;g.strokeStyle=it.color;g.beginPath();it.lines.forEach(line=>line.forEach((p,i)=>{const [x,y]=mercator(p[0],p[1],z);i?g.lineTo(x-left,y-top):g.moveTo(x-left,y-top)}));g.stroke()});
+  items.forEach(it=>{g.lineWidth=weightOf(it)*1.5;g.strokeStyle=it.color;g.beginPath();it.lines.forEach(line=>line.forEach((p,i)=>{const [x,y]=mercator(p[0],p[1],z);i?g.lineTo(x-left,y-top):g.moveTo(x-left,y-top)}));g.stroke()});
+  if(states.length){
+   // Keep only the chosen states and paint everything else dark grey.
+   const {features}=await atlas();
+   g.globalCompositeOperation='destination-in';g.beginPath();
+   features('states').filter(f=>states.includes(f.properties.name)).forEach(f=>polygons(f).forEach(poly=>poly.forEach(ring=>ring.forEach(([lon,lat],i)=>{const [x,y]=mercator(lat,lon,z);i?g.lineTo(x-left,y-top):g.moveTo(x-left,y-top)}))));
+   g.fill('evenodd');g.globalCompositeOperation='destination-over';g.fillStyle='#2b2f36';g.fillRect(0,0,canvas.width,canvas.height);g.globalCompositeOperation='source-over';
+  }
   g.font='16px sans-serif';g.fillStyle='#000';g.textAlign='right';g.fillText('© OpenStreetMap contributors',canvas.width-8,canvas.height-8);
   const blob=await new Promise(done=>canvas.toBlob(done,'image/png'));
   if(popup!==open)return;
@@ -1178,6 +1256,8 @@ document.getElementById('keep').onclick=()=>{
   location.replace(blankLink());
  }catch(e){say('This browser could not save the roads.')}
 };
+// A shared link is view only until its roads are saved to the visitor's own map.
+if(linked)document.querySelectorAll('.panel details,.panel input,.panel label,.panel button:not(#keep)').forEach(el=>el.style.display='none');
 window.onhashchange=()=>location.reload();
 (async()=>{
 try{
@@ -1186,5 +1266,86 @@ try{
  if(items.length){drawList();document.getElementById('fit').onclick();say(linked?'You are viewing a linked copy. Changes here are not saved unless you tap Save these roads on this device.':'Your saved roads are back on the map.')}
 }catch(e){say(linked?'That link is incomplete or damaged.':'Your saved roads could not be loaded.')}
 })();
+// Optional account: a full copy of the roads is kept in Firebase and updated after each change.
+var session=null,cloudTimer=null,syncing=false;
+const keep={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{v===null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};
+const note=text=>document.getElementById('account').textContent=text;
+async function squeeze(text){
+ const bytes=new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer());
+ let out='';for(let i=0;i<bytes.length;i+=8192)out+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ return btoa(out);
+}
+const expand=code=>new Response(new Blob([Uint8Array.from(atob(code),c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+async function token(){
+ const r=await fetch('https://securetoken.googleapis.com/v1/token?key='+STORE_KEY,{method:'POST',body:new URLSearchParams({grant_type:'refresh_token',refresh_token:session.refresh})});
+ if(!r.ok)throw Error('Please sign out and sign in again.');
+ return (await r.json()).id_token;
+}
+async function cloud(data){
+ const url=STORE.replace(/maps$/,'users/')+session.uid,headers={Authorization:'Bearer '+await token(),'Content-Type':'application/json'};
+ const r=await fetch(url,data===undefined?{headers}:{method:'PATCH',headers,body:JSON.stringify({fields:{data:{stringValue:data}}})});
+ if(r.status===404&&data===undefined)return null;
+ if(!r.ok)throw Error(`Account storage failed (code ${r.status}).`);
+ return data===undefined?expand((await r.json()).fields.data.stringValue):true;
+}
+async function upload(){
+ const sent=snapshot(),data=await squeeze(sent);
+ if(data.length>=900000)throw Error('Your map is too large to back up to the account.');
+ await cloud(data);
+ if(sent===snapshot())keep.set('roadmapper-unsynced',null);
+ note(`Signed in as ${session.email}. Backed up.`);
+}
+function cloudSoon(){
+ keep.set('roadmapper-unsynced','1');
+ if(!session||syncing)return;
+ clearTimeout(cloudTimer);cloudTimer=setTimeout(()=>upload().catch(e=>note(`Not backed up yet. ${e.message}`)),1500);
+}
+function showRoads(list){
+ endTrim();map.closePopup();items.forEach(x=>map.removeLayer(x.layer));
+ items=list.map(it=>({...it,layer:drawRoad(it.lines,it.color)}));items.forEach(addPopup);save();drawList();
+}
+// merge is used when signing in; otherwise the newest copy wins.
+async function sync(merge){
+ syncing=true;note('Syncing…');
+ try{
+  const text=await cloud();
+  if(text&&(merge||!keep.get('roadmapper-unsynced'))){
+   const list=JSON.parse(text);
+   if(merge){const have=new Set(list.map(x=>JSON.stringify(x.lines)));list.push(...JSON.parse(snapshot()).filter(x=>!have.has(JSON.stringify(x.lines))))}
+   showRoads(list);
+  }
+  await upload();
+ }finally{syncing=false}
+}
+function showAccount(){document.getElementById('signedout').hidden=!!session;document.getElementById('signout').hidden=!session}
+async function enter(action){
+ const email=document.getElementById('email').value.trim(),password=document.getElementById('password').value;
+ if(!email||password.length<6){note('Enter an email and a password of at least 6 characters.');return}
+ note('Signing in…');
+ try{
+  const r=await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:${action}?key=${STORE_KEY}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true})});
+  const d=await r.json();
+  if(!r.ok){
+   const code=(d.error&&d.error.message)||'';
+   throw Error(/EMAIL_EXISTS/.test(code)?'That email already has an account. Tap Sign in.':/INVALID|NOT_FOUND/.test(code)?'Wrong email or password.':/NOT_ALLOWED|CONFIGURATION/.test(code)?'Email sign-in is not turned on in Firebase yet.':`Could not sign in (${code}).`);
+  }
+  session={uid:d.localId,email:d.email,refresh:d.refreshToken};keep.set('roadmapper-session',JSON.stringify(session));
+  document.getElementById('password').value='';showAccount();await sync(true);
+ }catch(e){note(e.message)}
+}
+document.getElementById('signin').onclick=()=>enter('signInWithPassword');
+document.getElementById('signup').onclick=()=>enter('signUp');
+document.getElementById('signout').onclick=async()=>{
+ clearTimeout(cloudTimer);
+ try{await upload()}catch(e){if(!confirm('Your latest changes are not backed up. Sign out anyway?'))return}
+ session=null;keep.set('roadmapper-session',null);showAccount();
+ if(items.length&&confirm('Also remove these roads from this device? They stay in your account.'))showRoads([]);
+ note('Signed out.');
+};
+if(!linked){
+ try{session=JSON.parse(keep.get('roadmapper-session'))}catch(e){}
+ showAccount();
+ if(session)sync(false).catch(e=>note(e.message));
+}
 </script>
 </body></html>
