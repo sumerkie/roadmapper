@@ -38,7 +38,7 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 </style>
 </head>
 <body>
-<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 39</p>
+<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 40</p>
 <button id="theme" style="margin-top:10px;background:#ffffff26">Dark mode</button></header>
 <main>
 <section class="panel">
@@ -53,8 +53,8 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 <summary style="font-size:16px;font-weight:700;padding:8px 0;cursor:pointer">Route between two addresses or roads</summary>
 <input id="from" type="text" placeholder="Start: address, or road, city, state">
 <input id="to" type="text" placeholder="End: address, or road, city, state" style="margin-top:6px">
-<input id="via" type="text" placeholder="Go through (optional), such as Franklin, TN" style="margin-top:6px">
-<button id="routebtn" style="width:100%;margin-top:6px">Show routes</button>
+<input id="via" type="text" placeholder="Go through: roads or towns, separated by commas" style="margin-top:6px">
+<button id="routebtn" style="width:100%;margin-top:6px">Add route</button>
 <div id="routes"></div>
 </details>
 <div id="status">Enter a road name and location, then tap Find &amp; add road.</div>
@@ -123,7 +123,7 @@ function addPopup(it){
   return box;
  });
 }
-function drawList(){updateMiles();document.getElementById('roadsummary').textContent=`Your highlighted roads (${items.length})`;
+function drawList(){updateMiles();if(items.length)document.getElementById('color').value=items[0].color;document.getElementById('roadsummary').textContent=`Your highlighted roads (${items.length})`;
  roadList.innerHTML='';
  items.forEach((it,i)=>{
   const li=document.createElement('li'),dot=document.createElement('input'),name=document.createElement('span'),del=document.createElement('button');
@@ -904,42 +904,78 @@ async function findAddress(q){
  // Only the town is saved with the route, never the street address.
  return {road:hit.category==='highway'&&!a.house_number?a.road||hit.name:'',at:{lat:+hit.lat,lng:+hit.lon},point:`${hit.lon},${hit.lat}`,town:a.city||a.town||a.village||a.county||'address'};
 }
+// "Natchez Trace Parkway, I-55 Jackson MS, Hammond, LA" becomes three stops.
+function splitStops(text){
+ const out=[];
+ text.split(/\s*(?:[,;\n]|\bthen\b)\s*/i).filter(Boolean).forEach(part=>{if(stateName(part)&&out.length)out[out.length-1]+=', '+stateName(part);else out.push(part)});
+ return out;
+}
+// A listed road may name the town where you get on it, as in "I-55 Jackson MS".
+async function readStop(text){
+ const numbered=text.match(/^((?:interstate|i|us|sr|state route|highway|hwy)[\s-]*\d+[a-z]?)[\s,]*(.*)$/i);
+ if(numbered)return {road:numbered[1],near:numbered[2]?await findAddress(numbered[2]):null};
+ if(/\b(road|rd|street|st|avenue|ave|parkway|pkwy|highway|hwy|pike|boulevard|blvd|drive|dr|lane|trace|expressway|turnpike|freeway)\b\.?(,|$)/i.test(text)){
+  const [road,...rest]=text.split(',');
+  return {road:road.trim(),near:rest.length?await findAddress(rest.join(',').trim()):null};
+ }
+ return {town:await findAddress(text)};
+}
+async function drive(a,b){
+ const r=await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson&steps=true`);
+ const route=r.ok&&((await r.json()).routes||[])[0];
+ if(!route)throw Error('No driving route was found, or the route service did not answer.');
+ return route;
+}
+// The stretch of a listed road between where you would get on and off.
+async function alongRoad(stop,here,next){
+ const join=stop.near?stop.near.at:here,lats=[join.lat,next.lat],lngs=[join.lng,next.lng];
+ const box=`(${Math.min(...lats)-.7},${Math.min(...lngs)-.7},${Math.max(...lats)+.7},${Math.max(...lngs)+.7})`;
+ let lines=[];
+ for(const filter of roadFilters(stop.road)){
+  const data=await overpass(`[out:json][timeout:60];way["highway"]${filter}${box};out geom;`);
+  lines=data.elements.filter(w=>w.geometry&&w.geometry.length>1).map(asLine);
+  if(lines.length)break;
+ }
+ if(!lines.length)throw Error(`Could not find ${stop.road} along the way.`);
+ const points=lines.flat(),gap=(p,t)=>Math.hypot(p[0]-t.lat,(p[1]-t.lng)*.83);
+ const closest=t=>points.reduce((x,y)=>gap(y,t)<gap(x,t)?y:x);
+ const on=closest(join),off=closest(next),path=pathBetween(lines,on,off,300);
+ return {path,on:{lat:on[0],lng:on[1]},off:{lat:off[0],lng:off[1]}};
+}
 document.getElementById('routebtn').onclick=async()=>{
  const value=id=>document.getElementById(id).value.trim(),from=value('from'),to=value('to'),via=value('via');
  if(!from&&!to){say('Enter a start and end, or one road to highlight.');return}
  const button=document.getElementById('routebtn');button.disabled=true;
- endTrim();map.closePopup();merging=null;connecting=null;clearRoutes();say('Finding routes…');
+ endTrim();map.closePopup();merging=null;connecting=null;say('Finding your route…');
  try{
-  const stops=[];for(const q of [from,via,to].filter(Boolean))stops.push(await findAddress(q));
-  // A single road on its own is simply highlighted.
-  if(stops.length===1){
-   if(!stops[0].road)throw Error('Add a second place, or type a road with its city and state.');
-   addNewOnly(stops[0].road,stops[0].town,await namedRoad(stops[0]));return;
+  if(!from||!to){
+   const only=await findAddress(from||to);
+   if(!only.road)throw Error('Add a second place, or type a road with its city and state.');
+   addNewOnly(only.road,only.town,await namedRoad(only));return;
   }
-  const r=await fetch(`https://router.project-osrm.org/route/v1/driving/${stops.map(x=>x.point).join(';')}?alternatives=3&overview=full&geometries=geojson&steps=true`);
-  if(!r.ok)throw Error('The route service did not answer. Please try again shortly.');
-  const routes=(await r.json()).routes||[];
-  if(!routes.length)throw Error('No driving route was found.');
-  const box=document.getElementById('routes'),colors=['#1768b2','#e07b00','#7b2cbf'];
-  routes.slice(0,3).forEach((route,i)=>{
-   const line=route.geometry.coordinates.map(([lon,lat])=>[+lat.toFixed(5),+lon.toFixed(5)]),miles=Math.round(route.distance/1609.344);
-   // Name the route after the roads it spends the most distance on.
-   const used={};route.legs.forEach(leg=>leg.steps.forEach(step=>{const road=(step.ref||'').split(';')[0]||step.name;if(road)used[road]=(used[road]||0)+step.distance}));
-   const main=Object.keys(used).sort((a,b)=>used[b]-used[a]).slice(0,3).join(', ');
-   const keep=async()=>{
-    clearRoutes();say('Adding your route and its local streets…');
-    let streets=[],missed=false;
-    try{streets=await wholeStreets(route);for(const end of stops.filter(x=>x.road))streets=streets.concat(await namedRoad(end))}catch(e){missed=true}
-    addNewOnly(`Trip via ${main||'local roads'}`,`${stops[0].town} to ${stops[stops.length-1].town}`,[line,...streets]);
-    if(missed)say('Route saved, but the full local streets could not be loaded.');
-    ['from','to','via'].forEach(id=>document.getElementById(id).value='');
-   };
-   const preview=L.polyline(line,{color:colors[i],weight:5,opacity:.8,bubblingMouseEvents:false}).addTo(map);preview.on('click',keep);previews.push(preview);
-   const b=document.createElement('button');b.textContent=`Save route ${i+1}: ${miles} mi via ${main||'local roads'}`;b.style.cssText=`width:100%;margin-top:6px;background:${colors[i]};color:#fff`;b.onclick=keep;box.append(b);
-  });
-  const cancel=document.createElement('button');cancel.className='secondary';cancel.textContent='Cancel';cancel.style.cssText='width:100%;margin-top:6px';cancel.onclick=()=>{clearRoutes();say('Routes cleared.')};box.append(cancel);
-  map.fitBounds(L.featureGroup(previews).getBounds().pad(.15));
-  say('Tap a route on the map, or its button, to save it.');
+  const start=await findAddress(from),end=await findAddress(to),stops=[];
+  for(const text of splitStops(via))stops.push(await readStop(text));
+  const lines=[],legs=[];let here=start.at,miles=0;
+  const driveTo=async point=>{
+   if(map.distance(here,point)<30)return;
+   const route=await drive(here,point);
+   lines.push(route.geometry.coordinates.map(([lon,lat])=>[+lat.toFixed(5),+lon.toFixed(5)]));legs.push(...route.legs);miles+=route.distance/1609.344;here=point;
+  };
+  for(const [i,stop] of stops.entries()){
+   if(stop.town){await driveTo(stop.town.at);continue}
+   // Get off where the next listed stop, or the destination, is closest.
+   const later=stops.slice(i+1).find(x=>x.town||x.near),next=later?(later.town||later.near).at:end.at;
+   const part=await alongRoad(stop,here,next);
+   await driveTo(part.on);lines.push(...part.path);here=part.off;
+   miles+=part.path.reduce((sum,[p,q])=>sum+map.distance(p,q),0)/1609.344;
+  }
+  await driveTo(end.at);
+  let streets=[],missed=false;
+  try{streets=await wholeStreets({legs});for(const spot of [start,end].filter(x=>x.road))streets=streets.concat(await namedRoad(spot))}catch(e){missed=true}
+  addNewOnly(`Trip${via?' through '+splitStops(via).join(', '):''}`,`${start.town} to ${end.town}`,lines.concat(streets));
+  map.fitBounds(L.polyline(lines).getBounds().pad(.15));
+  say(`Route added, about ${Math.round(miles)} miles.${missed?' Some full local streets could not be loaded.':''} Check it on the map, and tap Undo if it went the wrong way.`);
+  ['from','to','via'].forEach(id=>document.getElementById(id).value='');
  }catch(e){say(e.message==='Load failed'||e.message==='Failed to fetch'?'Could not reach the route service. Please try again.':e.message)}
  finally{button.disabled=false}
 };
