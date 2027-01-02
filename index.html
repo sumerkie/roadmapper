@@ -38,7 +38,7 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 </style>
 </head>
 <body>
-<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 38</p>
+<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 39</p>
 <button id="theme" style="margin-top:10px;background:#ffffff26">Dark mode</button></header>
 <main>
 <section class="panel">
@@ -50,9 +50,9 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 <input id="color" type="color" value="#e53935" style="width:100%;height:42px;border:0;background:transparent">
 <div class="actions"><button id="add">Find &amp; add road</button></div>
 <details style="margin:12px 0 0">
-<summary style="font-size:16px;font-weight:700;padding:8px 0;cursor:pointer">Route between two addresses</summary>
-<input id="from" type="text" placeholder="Start address">
-<input id="to" type="text" placeholder="End address" style="margin-top:6px">
+<summary style="font-size:16px;font-weight:700;padding:8px 0;cursor:pointer">Route between two addresses or roads</summary>
+<input id="from" type="text" placeholder="Start: address, or road, city, state">
+<input id="to" type="text" placeholder="End: address, or road, city, state" style="margin-top:6px">
 <input id="via" type="text" placeholder="Go through (optional), such as Franklin, TN" style="margin-top:6px">
 <button id="routebtn" style="width:100%;margin-top:6px">Show routes</button>
 <div id="routes"></div>
@@ -864,21 +864,58 @@ async function wholeStreets(route){
  }
  return [...out.values()];
 }
+// When an end is a road rather than an address, all of it is highlighted (within about 5 miles).
+async function namedRoad({road,at}){
+ const name=road.replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+ const data=await overpass(`[out:json][timeout:60];way["highway"]["name"="${name}"](around:8000,${at.lat},${at.lng});out geom;`);
+ const parts=connectedParts(data.elements.filter(w=>w.geometry&&w.geometry.length>1).map(asLine));
+ if(!parts.length)return [];
+ const far=part=>Math.min(...part.map(line=>distanceTo(line,at)));
+ return parts.reduce((x,y)=>far(y)<far(x)?y:x);
+}
+// The pieces of these lines that are not highlighted yet.
+function notYetHighlighted(lines){
+ const cell=p=>[Math.floor(p[0]/.001),Math.floor(p[1]/.001)],grid=new Map();
+ items.forEach(it=>it.lines.forEach(line=>fill(line).forEach(p=>{const k=cell(p).join();if(!grid.has(k))grid.set(k,[]);grid.get(k).push(p)})));
+ const covered=p=>{const [y,x]=cell(p),k=Math.cos(p[0]*Math.PI/180);for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const q of grid.get((y+i)+','+(x+j))||[])if(Math.hypot((p[0]-q[0])*110540,(p[1]-q[1])*111320*k)<20)return true;return false};
+ const out=[];
+ lines.forEach(line=>{
+  const points=fill(line),old=points.map(covered);let run=[];
+  points.forEach((p,i)=>{
+   // One covered point is kept at each end, so new pieces meet the old ones.
+   if(!old[i]||old[i-1]===false||old[i+1]===false)run.push(p);
+   else{if(run.length>1)out.push(run);run=[]}
+  });
+  if(run.length>1)out.push(run);
+ });
+ return out;
+}
+function addNewOnly(name,place,lines){
+ const fresh=notYetHighlighted(lines);
+ if(!fresh.length){say('All of that is already highlighted.');return}
+ addItem(name,place,document.getElementById('color').value,fresh);
+ say('Added the parts that were not highlighted yet.');
+}
 async function findAddress(q){
  const r=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=us&limit=1&q='+encodeURIComponent(fullState(q)),{headers:{'Accept-Language':'en'}});
  const hit=r.ok&&(await r.json())[0];
  if(!hit)throw Error(`Could not find "${q}". Check the spelling, or try the street and city.`);
  const a=hit.address||{};
  // Only the town is saved with the route, never the street address.
- return {point:`${hit.lon},${hit.lat}`,town:a.city||a.town||a.village||a.county||'address'};
+ return {road:hit.category==='highway'&&!a.house_number?a.road||hit.name:'',at:{lat:+hit.lat,lng:+hit.lon},point:`${hit.lon},${hit.lat}`,town:a.city||a.town||a.village||a.county||'address'};
 }
 document.getElementById('routebtn').onclick=async()=>{
  const value=id=>document.getElementById(id).value.trim(),from=value('from'),to=value('to'),via=value('via');
- if(!from||!to){say('Enter both a start and an end address.');return}
+ if(!from&&!to){say('Enter a start and end, or one road to highlight.');return}
  const button=document.getElementById('routebtn');button.disabled=true;
  endTrim();map.closePopup();merging=null;connecting=null;clearRoutes();say('Finding routes…');
  try{
   const stops=[];for(const q of [from,via,to].filter(Boolean))stops.push(await findAddress(q));
+  // A single road on its own is simply highlighted.
+  if(stops.length===1){
+   if(!stops[0].road)throw Error('Add a second place, or type a road with its city and state.');
+   addNewOnly(stops[0].road,stops[0].town,await namedRoad(stops[0]));return;
+  }
   const r=await fetch(`https://router.project-osrm.org/route/v1/driving/${stops.map(x=>x.point).join(';')}?alternatives=3&overview=full&geometries=geojson&steps=true`);
   if(!r.ok)throw Error('The route service did not answer. Please try again shortly.');
   const routes=(await r.json()).routes||[];
@@ -892,8 +929,8 @@ document.getElementById('routebtn').onclick=async()=>{
    const keep=async()=>{
     clearRoutes();say('Adding your route and its local streets…');
     let streets=[],missed=false;
-    try{streets=await wholeStreets(route)}catch(e){missed=true}
-    addItem(`Trip via ${main||'local roads'}`,`${stops[0].town} to ${stops[stops.length-1].town}`,document.getElementById('color').value,[line,...streets]);
+    try{streets=await wholeStreets(route);for(const end of stops.filter(x=>x.road))streets=streets.concat(await namedRoad(end))}catch(e){missed=true}
+    addNewOnly(`Trip via ${main||'local roads'}`,`${stops[0].town} to ${stops[stops.length-1].town}`,[line,...streets]);
     if(missed)say('Route saved, but the full local streets could not be loaded.');
     ['from','to','via'].forEach(id=>document.getElementById(id).value='');
    };
