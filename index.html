@@ -38,7 +38,7 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 </style>
 </head>
 <body>
-<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 42</p>
+<header><h1>RoadMapper</h1><p>Find roads and highlight them on a map of the United States. Version 44</p>
 <button id="theme" style="margin-top:10px;background:#ffffff26">Dark mode</button></header>
 <main>
 <section class="panel">
@@ -64,6 +64,8 @@ body.dark{background:#0f131a;color:#e6ebf2;color-scheme:dark}
 </details>
 <div id="miles" style="font-weight:700;font-size:14px;margin:6px 0"></div>
 <div id="areas" style="font-size:14px;margin:0 0 6px"></div>
+<button class="secondary" id="countroads" style="width:100%;margin:0 0 6px">Count my roads</button>
+<div id="roadcount" style="font-weight:700;font-size:14px"></div>
 <details style="margin:6px 0">
 <summary style="font-size:14px;padding:6px 0;cursor:pointer">Account (optional)</summary>
 <div class="small">Back up your roads and open them on any device. Your email and roads are stored by this site. No emails are sent, so there is no password reset.</div>
@@ -745,18 +747,63 @@ async function updateAreas(){
  const run=++areaRun,label=document.getElementById('areas');
  if(!items.length){label.textContent='';return}
  try{
-  const {counties}=await atlas(),found=new Set();let last=null;
+  const {counties,features}=await atlas(),found=new Set();let last=null;
   const has=(c,p)=>p[0]>=c.box[0]&&p[0]<=c.box[1]&&p[1]>=c.box[2]&&p[1]<=c.box[3]&&inside(p,c.rings);
   for(const it of items)for(const line of it.lines)for(const p of fill(line)){
    const cell=Math.round(p[0]*200)+','+Math.round(p[1]*200);
    if(!countyAt.has(cell)){if(!last||!has(last,p))last=counties.find(c=>has(c,p))||null;countyAt.set(cell,last&&last.id)}
    if(countyAt.get(cell))found.add(countyAt.get(cell));
   }
-  if(run===areaRun)label.textContent=`Counties: ${found.size} · States: ${new Set([...found].map(id=>id.slice(0,2))).size}`;
+  const ids=new Set([...found].map(id=>id.slice(0,2))),names=features('states').filter(f=>ids.has(f.id)).map(f=>f.properties.name).sort();
+  if(run===areaRun)label.textContent=`Counties: ${found.size} · States: ${names.length} (${names.join(', ')})`;
  }catch(e){label.textContent='County count is unavailable right now.'}
+}
+// Which road each highlighted piece belongs to is looked up once, then remembered on this device.
+document.getElementById('countroads').onclick=async()=>{
+ const button=document.getElementById('countroads'),label=document.getElementById('roadcount');
+ let known={};try{known=JSON.parse(localStorage.getItem('roadmapper-names'))||{}}catch(e){}
+ const middle=line=>{const a=line[(line.length-1)>>1],b=line[line.length>>1];return [(a[0]+b[0])/2,(a[1]+b[1])/2]};
+ const samples=items.flatMap(it=>it.lines.flatMap(line=>line.length>40?line.filter((p,i)=>i%30===15):[middle(line)])).map(p=>({p,key:p[0].toFixed(4)+','+p[1].toFixed(4)}));
+ const todo=[...new Map(samples.filter(x=>!(x.key in known)).map(x=>[x.key,x])).values()];
+ button.disabled=true;
+ try{
+  for(let i=0;i<todo.length;i+=80){
+   label.textContent=`Checking roads… ${Math.round(i/todo.length*100)}%`;
+   const batch=todo.slice(i,i+80);
+   const data=await overpass(`[out:json][timeout:60];(${batch.map(x=>`way(around:12,${x.p[0].toFixed(5)},${x.p[1].toFixed(5)})["highway"]["highway"!~"_link$|^service$|^track$|^footway$|^path$|^cycleway$"];`).join('')});out geom;`);
+   const ways=data.elements.filter(w=>w.geometry&&w.geometry.length>1).map(w=>({line:asLine(w),tags:w.tags||{}}));
+   for(const {p,key} of batch){
+    let best=15,id='';
+    for(const w of ways){
+     const road=(w.tags.ref||'').split(';')[0].trim()||w.tags.name;if(!road)continue;
+     const d=distanceTo(w.line,{lat:p[0],lng:p[1]});if(d<best){best=d;id=(w.tags.ref?'#':'')+road}
+    }
+    known[key]=id;
+   }
+   try{localStorage.setItem('roadmapper-names',JSON.stringify(known))}catch(e){}
+  }
+  label.textContent=`Roads: ${countRoads(samples,known).toLocaleString()}`;
+ }catch(e){label.textContent=`Could not finish counting. ${e.message} Tap again to continue where it stopped.`}
+ finally{button.disabled=false}
+};
+// A numbered road counts once. A street name counts again only if it turns up more than about 5 miles away.
+function countRoads(samples,known){
+ const roads=new Map();
+ samples.forEach(({p,key})=>{const id=known[key];if(id){if(!roads.has(id))roads.set(id,[]);roads.get(id).push(p)}});
+ let total=0;
+ for(const [id,points] of roads){
+  if(id.startsWith('#')){total++;continue}
+  let left=points.slice();
+  while(left.length){
+   const group=[left.pop()];total++;
+   for(let i=0;i<group.length;i++)left=left.filter(q=>{if(Math.hypot(q[0]-group[i][0],(q[1]-group[i][1])*.83)>.07)return true;group.push(q);return false});
+  }
+ }
+ return total;
 }
 // Miles of highlighted road. Both sides of a highway, and roads added twice, count once.
 function updateMiles(){
+ document.getElementById('roadcount').textContent='';
  updateAreas();
  const grid=new Map();let metres=0,chain=0;
  for(const line of joinLines(items.flatMap(it=>it.lines))){
